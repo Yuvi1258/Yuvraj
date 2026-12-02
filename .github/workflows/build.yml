@@ -17,6 +17,7 @@ permissions:
 env:
   APP_NAME: "Yuvraj"                          # name under the icon (keep it short)
   APP_URL: "https://script.google.com/macros/s/AKfycbyxctv6mic57nAjsYLGlhF7LaUmn_Vx5bUVyafq2qmcKPiswCMNA1MR4mau3EvLdUthdg/exec"         # your Apps Script link, it ends with /exec
+  FAST_MODE: "yes"                                # yes = app opens at once (page kept on the phone). Put no to use the plain web page.
 
 jobs:
   build:
@@ -29,6 +30,10 @@ jobs:
           case "$APP_URL" in
             https://script.google.com/*/exec) ;;
             *) echo "::error::APP_URL is wrong. Paste your full web app link (https://script.google.com/macros/s/.../exec)"; exit 1;;
+          esac
+          case "$FAST_MODE" in
+            yes|no) ;;
+            *) echo "::error::FAST_MODE must be yes or no"; exit 1;;
           esac
           case "$APP_NAME" in
             *[\&\<\>\"\|\']*) echo "::error::APP_NAME must not contain & < > | or quote characters"; exit 1;;
@@ -68,11 +73,14 @@ jobs:
 
           cat > $P/gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2048m
-          android.useAndroidX=false
+          android.useAndroidX=true
           EOF
 
           cat > $P/app/build.gradle <<'EOF'
           plugins { id 'com.android.application' }
+          dependencies {
+              implementation 'androidx.core:core:1.12.0'
+          }
           android {
               namespace 'com.roomhisab.app'
               compileSdk 34
@@ -80,7 +88,7 @@ jobs:
                   applicationId 'com.roomhisab.app'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
+                  versionCode = (project.findProperty('vc') ?: '1').toString().toInteger()
                   versionName '1.0'
               }
               signingConfigs {
@@ -104,12 +112,22 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.VIBRATE" />
               <application
                   android:label="@string/app_name"
                   android:icon="@mipmap/ic_launcher"
                   android:theme="@style/AppTheme"
                   android:allowBackup="true"
                   android:usesCleartextTraffic="false">
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="com.roomhisab.app.files"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -123,6 +141,14 @@ jobs:
                   </activity>
               </application>
           </manifest>
+          EOF
+
+          mkdir -p $R/xml
+          cat > $R/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="pdf" path="pdf/" />
+          </paths>
           EOF
 
           cat > $R/values/strings.xml <<'EOF'
@@ -196,10 +222,18 @@ jobs:
           import android.app.Activity;
           import android.content.ActivityNotFoundException;
           import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.os.Message;
+          import android.util.Base64;
+          import android.view.View;
           import android.webkit.CookieManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceError;
           import android.webkit.WebResourceRequest;
@@ -207,15 +241,42 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.Toast;
+          import androidx.core.content.FileProvider;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
 
           public class MainActivity extends Activity {
               private static final String APP_URL = "__URL__";
+              private static final boolean FAST = "__FAST__".equals("yes");
+              private static final String BASE = "https://roomhisab.app/";
+              private static final String MARKER = "ROOMHISAB_PAGE";
+
               private WebView web;
+              private File cacheFile;
+              private SharedPreferences prefs;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private long started = 0;
+              private long lastCheck = 0;
+              private int badAnswers = 0;
 
               @Override
               protected void onCreate(Bundle saved) {
                   super.onCreate(saved);
+                  prefs = getSharedPreferences("rh", MODE_PRIVATE);
+                  cacheFile = new File(getFilesDir(), "app.html");
+
                   web = new WebView(this);
+                  web.setBackgroundColor(Color.parseColor("#0F766E"));
+                  web.setOverScrollMode(View.OVER_SCROLL_NEVER);
                   setContentView(web);
 
                   WebSettings s = web.getSettings();
@@ -230,15 +291,19 @@ jobs:
                   cm.setAcceptCookie(true);
                   cm.setAcceptThirdPartyCookies(web, true);
 
+                  web.addJavascriptInterface(new Bridge(), "RHNative");
+
                   web.setWebViewClient(new WebViewClient() {
                       @Override
                       public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                          return handle(r.getUrl().toString(), r.isForMainFrame());
+                          String u = r.getUrl().toString();
+                          if (u.startsWith(BASE + "retry")) { start(); return true; }
+                          return handle(u, r.isForMainFrame());
                       }
 
                       @Override
                       public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                          if (r.isForMainFrame()) showOffline();
+                          if (r.isForMainFrame() && !r.getUrl().toString().startsWith(BASE)) showOffline();
                       }
                   });
 
@@ -271,12 +336,259 @@ jobs:
                       }
                   });
 
-                  if (saved != null) web.restoreState(saved);
-                  else web.loadUrl(APP_URL);
+                  start();
               }
 
-              private static boolean isGoogle(String host) {
-                  return host.endsWith("google.com") || host.endsWith("googleusercontent.com")
+              // ---------- opening the app ----------
+              // Fast mode: the page is kept on the phone, so the app opens at once. A fresh copy is fetched in the
+              // background every time, and used from the next opening. If anything is off, the normal web page is used.
+              private void start() {
+                  started = System.currentTimeMillis();
+                  boolean classic = !FAST || prefs.getBoolean("classic", false);
+                  if (classic) { web.loadUrl(APP_URL); return; }
+                  String cached = readCache();
+                  if (cached != null) {
+                      showApp(cached);
+                      refreshCache(cached, true);
+                  } else {
+                      showSplash();
+                      firstFetch();
+                  }
+              }
+
+              private void showApp(String html) {
+                  web.loadDataWithBaseURL(BASE, html, "text/html", "utf-8", null);
+              }
+
+              private void showSplash() {
+                  String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                          + "<style>body{margin:0;background:#0F766E;color:#fff;font-family:sans-serif;display:flex;"
+                          + "flex-direction:column;align-items:center;justify-content:center;height:100vh}"
+                          + ".s{width:34px;height:34px;border:4px solid rgba(255,255,255,.35);border-top-color:#fff;"
+                          + "border-radius:50%;animation:r 1s linear infinite;margin-bottom:16px}"
+                          + "@keyframes r{to{transform:rotate(360deg)}}</style></head>"
+                          + "<body><div class='s'></div><div>Opening for the first time…</div></body></html>";
+                  web.loadData(html, "text/html", "utf-8");
+              }
+
+              private void firstFetch() {
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String html = null;
+                          boolean offline = false;
+                          try { html = fetchText(APP_URL + "?raw=1"); } catch (Exception e) { offline = true; }
+                          final String h = html;
+                          final boolean off = offline;
+                          ui.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (valid(h)) { writeCache(h); showApp(h); }
+                                  else if (off) showOffline();
+                                  else { prefs.edit().putBoolean("classic", true).apply(); web.loadUrl(APP_URL); }
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void refreshCache(final String current, final boolean mayReload) {
+                  lastCheck = System.currentTimeMillis();
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              final String h = fetchText(APP_URL + "?raw=1");
+                              if (valid(h) && !h.equals(current)) {
+                                  writeCache(h);
+                                  if (mayReload && System.currentTimeMillis() - started < 10000) {
+                                      ui.post(new Runnable() {
+                                          @Override
+                                          public void run() { showApp(h); }
+                                      });
+                                  }
+                              }
+                          } catch (Exception e) { /* no connection: keep what we have */ }
+                      }
+                  }).start();
+              }
+
+              private static boolean valid(String h) {
+                  return h != null && h.length() > 20000 && h.contains(MARKER) && h.contains("</html>");
+              }
+
+              private String readCache() {
+                  try {
+                      if (!cacheFile.exists()) return null;
+                      String h = new String(readAll(new FileInputStream(cacheFile)), "UTF-8");
+                      return valid(h) ? h : null;
+                  } catch (Exception e) { return null; }
+              }
+
+              private void writeCache(String h) {
+                  try {
+                      File tmp = new File(getFilesDir(), "app.tmp");
+                      OutputStream o = new FileOutputStream(tmp);
+                      o.write(h.getBytes("UTF-8"));
+                      o.close();
+                      if (!tmp.renameTo(cacheFile)) { cacheFile.delete(); tmp.renameTo(cacheFile); }
+                  } catch (Exception e) { /* ignore */ }
+              }
+
+              // ---------- talking to the server (used by the page through RHNative.api) ----------
+              public class Bridge {
+                  @JavascriptInterface
+                  public void api(final int id, final String json) {
+                      new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              String out;
+                              try {
+                                  out = post(json);
+                                  if (out == null || !out.trim().startsWith("{")) {
+                                      out = "{\"__err\":\"bad\"}";
+                                      noteBad();
+                                  } else {
+                                      badAnswers = 0;
+                                  }
+                              } catch (Exception e) {
+                                  out = "{\"__err\":\"net\"}";
+                              }
+                              final String js = "window.__rhcb(" + id + "," + JSONObject.quote(out) + ")";
+                              ui.post(new Runnable() {
+                                  @Override
+                                  public void run() { web.evaluateJavascript(js, null); }
+                              });
+                          }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public void sharePdf(final String name, final String b64) {
+                      ui.post(new Runnable() {
+                          @Override
+                          public void run() { sharePdfNow(name, b64, true); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openPdf(final String name, final String b64) {
+                      ui.post(new Runnable() {
+                          @Override
+                          public void run() { sharePdfNow(name, b64, false); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void shareText(final String text) {
+                      ui.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              Intent i = new Intent(Intent.ACTION_SEND);
+                              i.setType("text/plain");
+                              i.putExtra(Intent.EXTRA_TEXT, text);
+                              try { startActivity(Intent.createChooser(i, "Share")); }
+                              catch (Exception e) { toast("Could not share"); }
+                          }
+                      });
+                  }
+              }
+
+              // two wrong answers in a row (for example the server code was not updated): go back to the normal page
+              private void noteBad() {
+                  badAnswers++;
+                  if (badAnswers >= 2) {
+                      prefs.edit().putBoolean("classic", true).apply();
+                      ui.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              toast("Switching to the normal mode…");
+                              web.loadUrl(APP_URL);
+                          }
+                      });
+                  }
+              }
+
+              private static String post(String json) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(APP_URL).openConnection();
+                  c.setRequestMethod("POST");
+                  c.setDoOutput(true);
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(60000);
+                  c.setRequestProperty("Content-Type", "text/plain;charset=utf-8");
+                  OutputStream o = c.getOutputStream();
+                  o.write(json.getBytes("UTF-8"));
+                  o.close();
+                  try {
+                      if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
+                      return new String(readAll(c.getInputStream()), "UTF-8");
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              private static String fetchText(String url) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(40000);
+                  try {
+                      if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
+                      return new String(readAll(c.getInputStream()), "UTF-8");
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              private static byte[] readAll(InputStream in) throws IOException {
+                  ByteArrayOutputStream b = new ByteArrayOutputStream();
+                  byte[] buf = new byte[16384];
+                  int n;
+                  try {
+                      while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+                  } finally {
+                      in.close();
+                  }
+                  return b.toByteArray();
+              }
+
+              // ---------- sharing from the page (WhatsApp, PDF) ----------
+              private void sharePdfNow(String name, String b64, boolean share) {
+                  try {
+                      byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                      File dir = new File(getCacheDir(), "pdf");
+                      dir.mkdirs();
+                      File[] old = dir.listFiles();
+                      if (old != null) for (File f : old) f.delete();
+                      String safe = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                      if (!safe.endsWith(".pdf")) safe = safe + ".pdf";
+                      File f = new File(dir, safe);
+                      OutputStream o = new FileOutputStream(f);
+                      o.write(bytes);
+                      o.close();
+                      Uri u = FileProvider.getUriForFile(this, "com.roomhisab.app.files", f);
+                      Intent i;
+                      if (share) {
+                          i = new Intent(Intent.ACTION_SEND);
+                          i.setType("application/pdf");
+                          i.putExtra(Intent.EXTRA_STREAM, u);
+                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          startActivity(Intent.createChooser(i, "Share PDF"));
+                      } else {
+                          i = new Intent(Intent.ACTION_VIEW);
+                          i.setDataAndType(u, "application/pdf");
+                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          startActivity(i);
+                      }
+                  } catch (ActivityNotFoundException e) {
+                      toast("No PDF app found. Use Share PDF instead.");
+                  } catch (Exception e) {
+                      toast("Could not open the PDF");
+                  }
+              }
+
+              // ---------- links ----------
+              private static boolean isOurs(String host) {
+                  return host.equals("roomhisab.app") || host.endsWith("google.com") || host.endsWith("googleusercontent.com")
                           || host.endsWith("gstatic.com") || host.endsWith("googleapis.com");
               }
 
@@ -286,7 +598,7 @@ jobs:
                   String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
                   String host = u.getHost() == null ? "" : u.getHost().toLowerCase();
                   if (scheme.equals("http") || scheme.equals("https")) {
-                      if (isGoogle(host) || !mainFrame) return false;
+                      if (isOurs(host) || !mainFrame) return false;
                       open(new Intent(Intent.ACTION_VIEW, u));
                       return true;
                   }
@@ -326,22 +638,21 @@ jobs:
                   String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
                           + "<body style='font-family:sans-serif;text-align:center;padding:70px 24px;background:#0F766E;color:#fff'>"
                           + "<h2>No internet</h2><p>Check your connection, then tap the button.</p>"
-                          + "<a href='" + APP_URL + "' style='display:inline-block;margin-top:18px;padding:14px 28px;"
+                          + "<a href='" + BASE + "retry' style='display:inline-block;margin-top:18px;padding:14px 28px;"
                           + "border-radius:14px;background:#fff;color:#0F766E;font-weight:bold;text-decoration:none'>Try again</a>"
                           + "</body></html>";
-                  web.loadData(html, "text/html", "utf-8");
+                  web.loadDataWithBaseURL(BASE + "offline", html, "text/html", "utf-8", null);
               }
 
-              @Override
-              protected void onSaveInstanceState(Bundle out) {
-                  super.onSaveInstanceState(out);
-                  web.saveState(out);
-              }
-
+              // ---------- life cycle ----------
               @Override
               protected void onResume() {
                   super.onResume();
                   web.onResume();
+                  if (FAST && !prefs.getBoolean("classic", false) && System.currentTimeMillis() - lastCheck > 600000) {
+                      String c = readCache();
+                      if (c != null) refreshCache(c, false);
+                  }
               }
 
               @Override
@@ -350,9 +661,17 @@ jobs:
                   super.onPause();
               }
 
+              // the page gets the back button first (close a window, leave the profile); otherwise the app goes to the background
               @Override
               public void onBackPressed() {
-                  moveTaskToBack(true);       // keeps the app alive, like closing it normally
+                  web.evaluateJavascript(
+                          "(function(){try{return window.__rh_back?window.__rh_back():false;}catch(e){return false;}})()",
+                          new ValueCallback<String>() {
+                              @Override
+                              public void onReceiveValue(String v) {
+                                  if (!"true".equals(v)) moveTaskToBack(true);
+                              }
+                          });
               }
           }
           EOF
@@ -360,6 +679,7 @@ jobs:
           # put your name and link in
           sed -i "s|__NAME__|$APP_NAME|" $R/values/strings.xml
           sed -i "s|__URL__|$APP_URL|" $J/MainActivity.java
+          sed -i "s|__FAST__|$FAST_MODE|" $J/MainActivity.java
 
       - name: Build the app
         working-directory: apk
