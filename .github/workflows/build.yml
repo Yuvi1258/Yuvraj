@@ -267,6 +267,8 @@ jobs:
               private long started = 0;
               private long lastCheck = 0;
               private int badAnswers = 0;
+              private int netFails = 0;
+              private boolean classicNow = false;
 
               @Override
               protected void onCreate(Bundle saved) {
@@ -450,9 +452,14 @@ jobs:
                                       noteBad();
                                   } else {
                                       badAnswers = 0;
+                                      netFails = 0;
                                   }
                               } catch (Exception e) {
                                   out = "{\"__err\":\"net\"}";
+                                  final String why = String.valueOf(e.getMessage());
+                                  ui.post(new Runnable() { @Override public void run() { toast("Network: " + why); } });
+                                  netFails++;
+                                  if (netFails >= 4 && !classicNow) { classicNow = true; noteBad(); noteBad(); }
                               }
                               final String js = "window.__rhcb(" + id + "," + JSONObject.quote(out) + ")";
                               ui.post(new Runnable() {
@@ -511,16 +518,31 @@ jobs:
 
               private static String post(String json) throws IOException {
                   HttpURLConnection c = (HttpURLConnection) new URL(APP_URL).openConnection();
+                  c.setInstanceFollowRedirects(false);
                   c.setRequestMethod("POST");
                   c.setDoOutput(true);
                   c.setConnectTimeout(15000);
                   c.setReadTimeout(60000);
                   c.setRequestProperty("Content-Type", "text/plain;charset=utf-8");
+                  byte[] body = json.getBytes("UTF-8");
+                  c.setFixedLengthStreamingMode(body.length);
                   OutputStream o = c.getOutputStream();
-                  o.write(json.getBytes("UTF-8"));
+                  o.write(body);
                   o.close();
                   try {
-                      if (c.getResponseCode() != 200) throw new IOException("http " + c.getResponseCode());
+                      int code = c.getResponseCode();
+                      String loc = null;
+                      for (int hop = 0; hop < 5 && code >= 300 && code < 400; hop++) {
+                          loc = c.getHeaderField("Location");
+                          if (loc == null) break;
+                          c.disconnect();
+                          c = (HttpURLConnection) new URL(loc).openConnection();
+                          c.setInstanceFollowRedirects(false);
+                          c.setConnectTimeout(15000);
+                          c.setReadTimeout(60000);
+                          code = c.getResponseCode();
+                      }
+                      if (code != 200) throw new IOException("http " + code);
                       return new String(readAll(c.getInputStream()), "UTF-8");
                   } finally {
                       c.disconnect();
